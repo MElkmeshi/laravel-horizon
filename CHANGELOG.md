@@ -4,6 +4,14 @@ All notable changes to this package are documented here. The format follows [Kee
 
 ## Unreleased
 
+## 0.1.3 — 2026-12-02
+
+- The dashboard works under a Content Security Policy with nonces: when the request has a CSP nonce (`laravel::view::csp_nonce()`, which laravel-csp sets), its `<style>` and `<script>` tags carry `nonce="..."`, as PHP's `$nonceAttribute`, and so does the Bunny Fonts stylesheet `<link>`, as Laravel's Vite helper does for stylesheets. Without a nonce, the page is unchanged.
+- Added `laravel_horizon::csp_nonce(nonce)`, PHP's `Horizon::cspNonce()`: it sets the nonce for the current request.
+- The `auth(..)` callback is kept in the application's container instead of a process-wide `OnceLock`, so a second application in the same process (such as parallel tests) uses its own callback, not the first one's.
+- The provider's `tags(..)` taggers and `spawn_workers_with(..)` spawner, and the names given to `silence_jobs`, are kept per application (in its configuration) instead of in process-wide statics. Before, every application in a process added its taggers to one shared list, and only the first spawner counted.
+- `silence_jobs` called inside an application silences the names for that application only. Called outside any application, such as in a provider's `register`, it can't reach one, so those names still apply to every application in the process, as before. Added `silence_jobs_in(app.config(), names)` for a provider's `register`, which silences them for its own application only. `silenced_job_names` returns the current application's names and those silenced outside any application.
+
 ## 0.1.2 — 2026-12-02
 
 - Added: `silence_jobs` and `silenced_job_names`, a process-wide list of silenced job names that Horizon checks alongside `silenced`. Packages use it to silence their own jobs whatever the order of the providers, as PHP packages push to `horizon.silenced` in their `boot`.

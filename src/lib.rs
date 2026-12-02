@@ -14,29 +14,24 @@ pub mod repositories;
 mod store;
 pub mod supervisor;
 
-use std::sync::OnceLock;
-
 use laravel::config::queue::ConnectionConfig;
 use serde_json::Value;
 
 pub use config::{AutoScalingStrategy, Balance, HorizonConfig, SupervisorConfig, Trim, TrimSnapshots};
-pub use http::{AuthUsing, Authenticate, check};
+pub use http::{AuthUsing, Authenticate, check, csp_nonce};
 pub use options::{ProvisioningPlan, SupervisorOptions};
-pub use payload::{JobPayload, TagsUsing, silence_jobs, silenced_job_names};
+pub use payload::{JobPayload, TagsUsing, silence_jobs, silence_jobs_in, silenced_job_names};
 pub use provider::HorizonServiceProvider;
 pub use queue::{HorizonJob, HorizonRedisQueue};
 
 use crate::repositories::jobs::JobRepository;
 
-static SPAWNER: OnceLock<supervisor::Spawner> = OnceLock::new();
-
-pub(crate) fn set_spawner(spawner: supervisor::Spawner) {
-    let _ = SPAWNER.set(spawner);
-}
-
-/// The spawner of worker processes: the provider's, or [`supervisor::process_spawner`].
+/// The spawner of worker processes: the current application's provider's, or
+/// [`supervisor::process_spawner`].
 pub(crate) fn spawner() -> supervisor::Spawner {
-    SPAWNER.get().cloned().unwrap_or_else(supervisor::process_spawner)
+    payload::runtime()
+        .and_then(|runtime| runtime.spawner.clone())
+        .unwrap_or_else(supervisor::process_spawner)
 }
 
 /// Whether Horizon records the jobs of the queue connection `connection`: those using the

@@ -1,7 +1,7 @@
 //! The dashboard and its JSON API: `routes/web.php`, the controllers, and the `Authenticate`
 //! middleware.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 use indexmap::IndexMap;
@@ -20,18 +20,38 @@ use crate::repositories::workload::{WaitTimeCalculator, workload};
 /// Decides who may open the dashboard: `Horizon::auth()`.
 pub type AuthUsing = Arc<dyn Fn(&http::request::Parts) -> BoxFuture<'_, bool> + Send + Sync>;
 
-static AUTH_USING: OnceLock<AuthUsing> = OnceLock::new();
-
-pub(crate) fn set_auth_using(auth: AuthUsing) {
-    let _ = AUTH_USING.set(auth);
-}
+/// The application's `auth()` callback, kept in its container so each application has its own.
+#[derive(Clone)]
+pub(crate) struct DashboardAuth(pub(crate) AuthUsing);
 
 /// `Horizon::check()`: the `auth()` callback, or only in the `local` environment.
 pub async fn check(request: &http::request::Parts) -> bool {
-    match AUTH_USING.get() {
-        Some(auth) => auth(request).await,
-        None => laravel::config().app.env.is_local(),
+    match laravel::resolve::<DashboardAuth>().await {
+        Ok(auth) => (auth.0)(request).await,
+        Err(_) => laravel::config().app.env.is_local(),
     }
+}
+
+/// `Horizon::cspNonce()`: sets the Content Security Policy nonce that the dashboard's `<style>`,
+/// `<script>` and stylesheet `<link>` tags carry, for the current request.
+///
+/// It sets the request's [`laravel::view::use_csp_nonce`], which the dashboard reads, so an
+/// application whose CSP middleware already calls that (such as laravel-csp's) doesn't need it.
+/// Without a nonce, the tags have no `nonce` attribute. An empty string clears the nonce.
+///
+/// # Panics
+///
+/// Panics outside of the application.
+#[track_caller]
+pub fn csp_nonce(nonce: impl Into<String>) {
+    laravel::view::use_csp_nonce(nonce);
+}
+
+/// ` nonce="..."` with the request's CSP nonce, or nothing: `Horizon::$nonceAttribute`.
+fn nonce_attribute() -> String {
+    laravel::view::csp_nonce()
+        .map(|nonce| format!(" nonce=\"{}\"", escape(&nonce)))
+        .unwrap_or_default()
 }
 
 /// `Authenticate`: a `403` unless [`check`] allows the request.
@@ -115,15 +135,16 @@ fn query_int(query: &IndexMap<String, String>, key: &str) -> Option<i64> {
 
 /// `Horizon::css()`, `Horizon::js()` and `scriptVariables()` on the `layout` view.
 fn layout(config: &HorizonConfig) -> String {
+    let nonce = nonce_attribute();
     let css = format!(
-        "<style data-scheme=\"light\">{}</style>\n<style data-scheme=\"dark\">{}</style>\n<style>{}</style>",
+        "<style data-scheme=\"light\"{nonce}>{}</style>\n<style data-scheme=\"dark\"{nonce}>{}</style>\n<style{nonce}>{}</style>",
         include_str!("../resources/dist/styles.css"),
         include_str!("../resources/dist/styles-dark.css"),
         include_str!("../resources/dist/app.css"),
     );
     let variables = json!({ "path": config.path, "proxy_path": "" });
     let js = format!(
-        "<script type=\"module\">\n    window.Horizon = {};\n    {}\n</script>",
+        "<script type=\"module\"{nonce}>\n    window.Horizon = {};\n    {}\n</script>",
         variables.to_string().replace("</", "<\\/"),
         include_str!("../resources/dist/app.js")
             .replace("\r\n", "\n")
@@ -136,6 +157,7 @@ fn layout(config: &HorizonConfig) -> String {
         .map(|name| format!(" - {}", escape(name)))
         .unwrap_or_default();
     include_str!("../resources/layout.html")
+        .replace("__HORIZON_NONCE__", &nonce)
         .replace(
             "__HORIZON_CSRF__",
             &escape(&laravel::session::csrf_token().unwrap_or_default()),

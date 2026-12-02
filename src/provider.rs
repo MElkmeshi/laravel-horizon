@@ -85,18 +85,16 @@ impl ServiceProvider for HorizonServiceProvider {
         for setting in &self.settings {
             setting(section);
         }
+        config.set(crate::payload::HorizonRuntime(Arc::new(crate::payload::Runtime::new(
+            self.tags.clone(),
+            self.spawner.clone(),
+        ))));
     }
 
     fn register(&self, app: &mut Registrar) {
         app.discover(env!("CARGO_CRATE_NAME"));
         if let Some(auth) = &self.auth {
-            crate::http::set_auth_using(auth.clone());
-        }
-        for tags in &self.tags {
-            crate::payload::add_tagger(tags.clone());
-        }
-        if let Some(spawner) = &self.spawner {
-            crate::set_spawner(spawner.clone());
+            app.instance(crate::http::DashboardAuth(auth.clone()));
         }
         let config = app.config().section::<HorizonConfig>().clone();
         let prefix = config.key_prefix(&app.config().app.name);

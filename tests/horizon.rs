@@ -82,6 +82,45 @@ fn fake_spawner() -> Spawner {
     })
 }
 
+/// Sets the request's CSP nonce from an `x-csp-nonce` header, as an application's CSP middleware
+/// would, with `laravel_horizon::csp_nonce` (`Horizon::cspNonce()`).
+#[derive(Debug, Clone, Copy)]
+struct CspNonce;
+
+impl laravel::http::Middleware for CspNonce {
+    async fn handle(
+        &self,
+        request: laravel::http::Request,
+        next: laravel::http::Next,
+    ) -> laravel::Result<laravel::http::Response> {
+        if let Some(nonce) = request.header("x-csp-nonce") {
+            laravel_horizon::csp_nonce(nonce.to_owned());
+        }
+        Ok(next.run(request).await)
+    }
+}
+
+/// A second application in the same process, whose `auth()` callback allows other requests.
+fn other_app() -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("APP_URL", "http://localhost"),
+            ("APP_KEY", "base64:2fl+Ktvkfl+Fuz4Qp/A75G2RTiWVA/ZoKZvp6fiiM10="),
+            ("CACHE_STORE", "memory"),
+        ])
+        .with_providers(|providers| {
+            providers.add(
+                HorizonServiceProvider::new()
+                    .auth(|request| Box::pin(async move { request.headers.contains_key("x-other") })),
+            );
+        })
+        .with_services(|app| {
+            laravel_horizon::silence_jobs_in(app.config(), ["other::Registered"]);
+        })
+        .create()
+}
+
 fn app() -> Application {
     let url = redis_url().unwrap_or_else(|| "redis://127.0.0.1:6379/15".to_owned());
     let prefix = format!("{}:", unique("horizon-test"));
@@ -113,6 +152,9 @@ fn app() -> Application {
                     })
                     .spawn_workers_with(fake_spawner()),
             );
+        })
+        .with_middleware(|middleware, _| {
+            middleware.append(CspNonce);
         })
         .create()
 }
@@ -316,6 +358,93 @@ async fn serves_the_dashboard_to_authorized_requests(app: Application) -> larave
     assert!(html.contains("window.Horizon = {\"path\":\"horizon\",\"proxy_path\":\"\"};"));
     assert!(html.contains("<style data-scheme=\"dark\">"));
     assert!(!html.contains("__HORIZON_"));
+    Ok(())
+}
+
+#[laravel::test(app = app)]
+async fn the_dashboard_tags_carry_the_csp_nonce(app: Application) -> laravel::Result<()> {
+    let page = app
+        .get("/horizon")
+        .header("x-horizon", "1")
+        .header("x-csp-nonce", "r4nd\"om<")
+        .await;
+    page.assert_ok();
+    let html = page.text();
+    let nonce = " nonce=\"r4nd&quot;om&lt;\">";
+    assert!(html.contains(&format!("<style data-scheme=\"light\"{nonce}")));
+    assert!(html.contains(&format!("<style data-scheme=\"dark\"{nonce}")));
+    assert_eq!(html.matches(&format!("<style{nonce}")).count(), 1);
+    assert_eq!(html.matches(&format!("<script type=\"module\"{nonce}")).count(), 1);
+    assert!(!html.contains("<style>"));
+    assert!(!html.contains("<script type=\"module\">"));
+    assert!(html.contains(&format!(
+        "<link href=\"https://fonts.bunny.net/css?family=figtree:300,400,500,600\" rel=\"stylesheet\"{} />",
+        nonce.trim_end_matches('>')
+    )));
+
+    let page = app.get("/horizon").header("x-horizon", "1").await;
+    page.assert_ok();
+    let html = page.text();
+    assert!(!html.contains(" nonce=\"r4nd"));
+    assert!(html.contains("<style data-scheme=\"light\">"));
+    assert!(html.contains("<style data-scheme=\"dark\">"));
+    assert!(html.contains("<script type=\"module\">\n    window.Horizon = "));
+    assert!(
+        html.contains(
+            "<link href=\"https://fonts.bunny.net/css?family=figtree:300,400,500,600\" rel=\"stylesheet\" />"
+        )
+    );
+    Ok(())
+}
+
+#[laravel::test(app = app)]
+async fn each_application_keeps_its_own_auth_callback(app: Application) -> laravel::Result<()> {
+    let other = other_app();
+    other.get("/horizon").header("x-other", "1").await.assert_ok();
+    other.get("/horizon").header("x-horizon", "1").await.assert_status(403);
+    app.get("/horizon").header("x-horizon", "1").await.assert_ok();
+    app.get("/horizon").header("x-other", "1").await.assert_status(403);
+    Ok(())
+}
+
+/// The tags and `silenced` flag Horizon adds to a job named `job` pushed in `app`.
+async fn prepared(app: &Application, job: &str) -> (Value, Value) {
+    let job = job.to_owned();
+    app.scope(async move || {
+        let mut payload =
+            laravel_horizon::JobPayload::new(json!({ "id": "1", "job": job, "data": { "invoice_id": 7 } }).to_string());
+        payload.prepare(&HorizonConfig::default());
+        (payload.decoded["tags"].clone(), payload.decoded["silenced"].clone())
+    })
+    .await
+}
+
+#[laravel::test(app = app)]
+async fn each_application_keeps_its_own_taggers_and_silenced_jobs(app: Application) -> laravel::Result<()> {
+    let other = other_app();
+
+    assert_eq!(prepared(&app, "billing::SendInvoice").await.0, json!(["invoice:7"]));
+    assert_eq!(prepared(&other, "billing::SendInvoice").await.0, json!([]));
+
+    app.scope(async || laravel_horizon::silence_jobs(["billing::OnlyHere"]))
+        .await;
+    assert_eq!(prepared(&app, "billing::OnlyHere").await.1, json!(true));
+    assert_eq!(prepared(&other, "billing::OnlyHere").await.1, json!(false));
+    assert!(
+        app.scope(async || laravel_horizon::silenced_job_names())
+            .await
+            .contains(&"billing::OnlyHere".to_owned())
+    );
+    assert!(
+        !other
+            .scope(async || laravel_horizon::silenced_job_names())
+            .await
+            .contains(&"billing::OnlyHere".to_owned())
+    );
+
+    // `silence_jobs_in` from a provider's `register` reaches only that application.
+    assert_eq!(prepared(&other, "other::Registered").await.1, json!(true));
+    assert_eq!(prepared(&app, "other::Registered").await.1, json!(false));
     Ok(())
 }
 

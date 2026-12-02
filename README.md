@@ -9,6 +9,7 @@
 - [Configuration](#configuration)
 - [Balancing](#balancing)
 - [Dashboard authorization](#dashboard-authorization)
+- [Content Security Policy](#content-security-policy)
 - [Running Horizon](#running-horizon)
 - [Tags](#tags)
 - [Metrics](#metrics)
@@ -113,7 +114,19 @@ HorizonServiceProvider::new().auth(|request| {
 })
 ```
 
+Each application keeps its own callback, so several applications in one process (such as parallel tests) don't share it.
+
 The dashboard is served under the `web` middleware group, on `HORIZON_DOMAIN` when it's set.
+
+## Content Security Policy
+
+When the request has a CSP nonce, the dashboard's `<style>` and `<script>` tags and the font stylesheet's `<link>` carry it as `nonce="..."`, as Laravel's Vite helper does for stylesheets. Without one, they have no `nonce` attribute. The nonce is Laravel Rust's per-request [`laravel::view::csp_nonce()`](https://docs.rs/laravel-rust/latest/laravel/view/fn.csp_nonce.html), which [laravel-csp](https://crates.io/crates/laravel-csp)'s middleware sets. With another CSP middleware, set it with `laravel::view::use_csp_nonce(..)` or with PHP's `Horizon::cspNonce()`:
+
+```rust,ignore
+laravel_horizon::csp_nonce(&nonce); // for the current request
+```
+
+The nonce alone isn't enough for a strict policy. As in PHP, the dashboard's Vue app compiles its templates in the browser, which needs `'unsafe-eval'` in `script-src`, and the page loads the Figtree font from `fonts.bunny.net` (`font-src`; the stylesheet itself carries the nonce). Its favicon is a `data:` image (`img-src`).
 
 ## Running Horizon
 
@@ -155,7 +168,7 @@ HorizonServiceProvider::new().tags(|name, data| match name {
 })
 ```
 
-Monitor a tag from the dashboard's Monitoring screen to keep its jobs for `trim.monitored` minutes. Failed jobs are tagged `failed:{tag}` too, and jobs with a tag in `silenced_tags`, or a name in `silenced` or registered with `laravel_horizon::silence_jobs([...])` (for packages, whatever the order of the providers), show under Silenced instead of Completed.
+Monitor a tag from the dashboard's Monitoring screen to keep its jobs for `trim.monitored` minutes. Failed jobs are tagged `failed:{tag}` too, and jobs with a tag in `silenced_tags`, or a name in `silenced` or registered with `laravel_horizon::silence_jobs([...])` (for packages, whatever the order of the providers), show under Silenced instead of Completed. Inside the application, `silence_jobs` silences the names for that application only; called outside any application (such as in a provider's `register`), it can't reach one, so the names apply to every application in the process. In `register`, use `laravel_horizon::silence_jobs_in(app.config(), [...])` to silence them for that application only. The provider's `tags(..)` and `spawn_workers_with(..)` also belong to its own application.
 
 ## Metrics
 
@@ -181,7 +194,7 @@ Every job that completes adds its runtime to its job's and its queue's throughpu
 - The Batches screen and its API (`/api/batches`), over Laravel Rust's job batches.
 - `horizon:supervisor`, `horizon:work`, `horizon:supervisors`, `horizon:supervisor-status`, `horizon:pause-supervisor`, `horizon:continue-supervisor`, `horizon:forget`, `horizon:purge`, `horizon:timeout`, `horizon:listen`, `horizon:install`, `horizon:publish`, and the Redis command queue they use.
 - The events `MasterSupervisorLooped`, `SupervisorLooped`, `WorkerProcessRestarting`, `UnableToLaunchProcess` and the others in `Laravel\Horizon\Events`, as Laravel Rust events.
-- `Horizon::night()`, the CSP nonce, `proxy_path`, `MasterSupervisor::determineNameUsing()`, and Redis Cluster hash-tagged prefixes.
+- `Horizon::night()`, `proxy_path`, `MasterSupervisor::determineNameUsing()`, and Redis Cluster hash-tagged prefixes.
 
 ## License
 

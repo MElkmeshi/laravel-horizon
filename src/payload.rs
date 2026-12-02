@@ -1,6 +1,6 @@
 //! `JobPayload` and `Tags`: what Horizon adds to a job's payload when it's pushed, and reads back.
 
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use serde_json::{Map, Value};
 
@@ -9,31 +9,45 @@ use crate::config::HorizonConfig;
 /// Finds the tags of a job from its name and its data: `Tags::for()`.
 pub type TagsUsing = Arc<dyn Fn(&str, &Value) -> Vec<String> + Send + Sync>;
 
-static TAGGERS: OnceLock<RwLock<Vec<TagsUsing>>> = OnceLock::new();
-
-fn taggers() -> &'static RwLock<Vec<TagsUsing>> {
-    TAGGERS.get_or_init(RwLock::default)
+/// Horizon's state for one application: the provider's taggers and worker spawner, and the job
+/// names [`silence_jobs`] silenced. It's kept in the application's configuration, so each
+/// application in a process has its own.
+#[derive(Default)]
+pub(crate) struct Runtime {
+    pub(crate) taggers: Vec<TagsUsing>,
+    pub(crate) spawner: Option<crate::supervisor::Spawner>,
+    silenced: RwLock<Vec<String>>,
 }
 
-static SILENCED_JOBS: OnceLock<RwLock<Vec<String>>> = OnceLock::new();
-
-fn silenced_jobs() -> &'static RwLock<Vec<String>> {
-    SILENCED_JOBS.get_or_init(RwLock::default)
+impl Runtime {
+    pub(crate) fn new(taggers: Vec<TagsUsing>, spawner: Option<crate::supervisor::Spawner>) -> Self {
+        Self {
+            taggers,
+            spawner,
+            silenced: RwLock::default(),
+        }
+    }
 }
 
-/// Silences jobs by name, as `silenced` does, for the whole process: a package can call it at
-/// any time, whatever the order of the providers, as PHP packages push to `horizon.silenced` in
-/// their `boot`. Horizon checks these names alongside `HorizonConfig::silenced`.
-///
-/// ```
-/// laravel_horizon::silence_jobs(["my_package::HeartbeatJob"]);
-///
-/// assert!(laravel_horizon::silenced_job_names().contains(&"my_package::HeartbeatJob".to_owned()));
-/// ```
-pub fn silence_jobs<S: Into<String>>(names: impl IntoIterator<Item = S>) {
-    let mut silenced = silenced_jobs()
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+/// Holds an application's [`Runtime`] in its configuration.
+#[derive(Clone)]
+pub(crate) struct HorizonRuntime(pub(crate) Arc<Runtime>);
+
+/// The current application's Horizon state, or `None` outside an application or without the
+/// provider.
+pub(crate) fn runtime() -> Option<Arc<Runtime>> {
+    laravel::context::Context::current()?;
+    laravel::config()
+        .get::<HorizonRuntime>()
+        .map(|runtime| Arc::clone(&runtime.0))
+}
+
+/// Job names silenced by [`silence_jobs`] calls made outside any application, where no
+/// application's state can be reached. They apply to every application in the process.
+static UNBOUND_SILENCED_JOBS: RwLock<Vec<String>> = RwLock::new(Vec::new());
+
+fn add_names<S: Into<String>>(list: &RwLock<Vec<String>>, names: impl IntoIterator<Item = S>) {
+    let mut silenced = list.write().unwrap_or_else(PoisonError::into_inner);
     for name in names {
         let name = name.into();
         if !silenced.contains(&name) {
@@ -42,27 +56,60 @@ pub fn silence_jobs<S: Into<String>>(names: impl IntoIterator<Item = S>) {
     }
 }
 
-/// The job names [`silence_jobs`] silenced.
+fn names_of(list: &RwLock<Vec<String>>) -> Vec<String> {
+    list.read().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+/// Silences jobs by name, as `silenced` does, for the current application: a package can call it
+/// at any time, whatever the order of the providers, as PHP packages push to `horizon.silenced`
+/// in their `boot`. Horizon checks these names alongside `HorizonConfig::silenced`.
+///
+/// Inside the application (a request, a command, a job, `Application::scope`), the names belong
+/// to that application. Outside any application, such as in a provider's `register`, there's no
+/// application to reach, so the names apply to every application in the process. A provider's
+/// `register` can use [`silence_jobs_in`] instead, for its own application only.
+///
+/// ```
+/// laravel_horizon::silence_jobs(["my_package::HeartbeatJob"]);
+///
+/// assert!(laravel_horizon::silenced_job_names().contains(&"my_package::HeartbeatJob".to_owned()));
+/// ```
+pub fn silence_jobs<S: Into<String>>(names: impl IntoIterator<Item = S>) {
+    match runtime() {
+        Some(runtime) => add_names(&runtime.silenced, names),
+        None => add_names(&UNBOUND_SILENCED_JOBS, names),
+    }
+}
+
+/// Silences jobs by name for the application whose configuration is `config`, such as from a
+/// provider's `register` with `app.config()`. Without Horizon's provider in that application, it
+/// does nothing.
+///
+/// ```ignore
+/// fn register(&self, app: &mut Registrar) {
+///     laravel_horizon::silence_jobs_in(app.config(), ["my_package::HeartbeatJob"]);
+/// }
+/// ```
+pub fn silence_jobs_in<S: Into<String>>(config: &laravel::config::Config, names: impl IntoIterator<Item = S>) {
+    if let Some(runtime) = config.get::<HorizonRuntime>() {
+        add_names(&runtime.0.silenced, names);
+    }
+}
+
+/// The job names [`silence_jobs`] silenced: the current application's and those silenced
+/// outside any application.
 pub fn silenced_job_names() -> Vec<String> {
-    silenced_jobs()
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
+    let mut names = runtime().map(|runtime| names_of(&runtime.silenced)).unwrap_or_default();
+    for name in names_of(&UNBOUND_SILENCED_JOBS) {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
 }
 
 fn is_silenced_job(name: &str) -> bool {
-    silenced_jobs()
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter()
-        .any(|silenced| silenced == name)
-}
-
-pub(crate) fn add_tagger(tagger: TagsUsing) {
-    taggers()
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push(tagger);
+    silenced_job_names().iter().any(|silenced| silenced == name)
 }
 
 /// A job's payload, decoded: `JobPayload`.
@@ -147,11 +194,8 @@ impl JobPayload {
         let name = self.display_name();
         let data = self.decoded.get("data").cloned().unwrap_or(Value::Null);
         let mut tags = self.tags();
-        for tagger in taggers()
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-        {
+        let runtime = runtime();
+        for tagger in runtime.iter().flat_map(|runtime| runtime.taggers.iter()) {
             for tag in tagger(&name, &data) {
                 if !tags.contains(&tag) {
                     tags.push(tag);
