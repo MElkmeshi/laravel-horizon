@@ -15,6 +15,49 @@ fn taggers() -> &'static RwLock<Vec<TagsUsing>> {
     TAGGERS.get_or_init(RwLock::default)
 }
 
+static SILENCED_JOBS: OnceLock<RwLock<Vec<String>>> = OnceLock::new();
+
+fn silenced_jobs() -> &'static RwLock<Vec<String>> {
+    SILENCED_JOBS.get_or_init(RwLock::default)
+}
+
+/// Silences jobs by name, as `silenced` does, for the whole process: a package can call it at
+/// any time, whatever the order of the providers, as PHP packages push to `horizon.silenced` in
+/// their `boot`. Horizon checks these names alongside `HorizonConfig::silenced`.
+///
+/// ```
+/// laravel_horizon::silence_jobs(["my_package::HeartbeatJob"]);
+///
+/// assert!(laravel_horizon::silenced_job_names().contains(&"my_package::HeartbeatJob".to_owned()));
+/// ```
+pub fn silence_jobs<S: Into<String>>(names: impl IntoIterator<Item = S>) {
+    let mut silenced = silenced_jobs()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for name in names {
+        let name = name.into();
+        if !silenced.contains(&name) {
+            silenced.push(name);
+        }
+    }
+}
+
+/// The job names [`silence_jobs`] silenced.
+pub fn silenced_job_names() -> Vec<String> {
+    silenced_jobs()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+fn is_silenced_job(name: &str) -> bool {
+    silenced_jobs()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|silenced| silenced == name)
+}
+
 pub(crate) fn add_tagger(tagger: TagsUsing) {
     taggers()
         .write()
@@ -115,7 +158,9 @@ impl JobPayload {
                 }
             }
         }
-        let silenced = config.silenced.contains(&name) || tags.iter().any(|tag| config.silenced_tags.contains(tag));
+        let silenced = config.silenced.contains(&name)
+            || is_silenced_job(&name)
+            || tags.iter().any(|tag| config.silenced_tags.contains(tag));
         self.set([
             ("type", Value::String("job".to_owned())),
             ("displayName", Value::String(name)),
@@ -145,6 +190,31 @@ fn string_list(value: Option<&Value>) -> Vec<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn silences_the_jobs_of_the_registry() {
+        let mut payload = JobPayload::new(json!({ "id": "a", "job": "registry::Silenced", "data": {} }).to_string());
+        payload.prepare(&HorizonConfig::default());
+        assert_eq!(payload.decoded["silenced"], false);
+
+        silence_jobs(["registry::Silenced"]);
+        silence_jobs(["registry::Silenced".to_owned()]);
+        assert_eq!(
+            silenced_job_names()
+                .iter()
+                .filter(|name| *name == "registry::Silenced")
+                .count(),
+            1
+        );
+
+        let mut payload = JobPayload::new(json!({ "id": "b", "job": "registry::Silenced", "data": {} }).to_string());
+        payload.prepare(&HorizonConfig::default());
+        assert_eq!(payload.decoded["silenced"], true);
+
+        let mut other = JobPayload::new(json!({ "id": "c", "job": "registry::Other", "data": {} }).to_string());
+        other.prepare(&HorizonConfig::default());
+        assert_eq!(other.decoded["silenced"], false);
+    }
 
     #[test]
     fn prepares_the_payload() {

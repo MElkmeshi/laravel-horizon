@@ -155,7 +155,7 @@ HorizonServiceProvider::new().tags(|name, data| match name {
 })
 ```
 
-Monitor a tag from the dashboard's Monitoring screen to keep its jobs for `trim.monitored` minutes. Failed jobs are tagged `failed:{tag}` too, and jobs with a tag in `silenced_tags`, or a name in `silenced`, show under Silenced instead of Completed.
+Monitor a tag from the dashboard's Monitoring screen to keep its jobs for `trim.monitored` minutes. Failed jobs are tagged `failed:{tag}` too, and jobs with a tag in `silenced_tags`, or a name in `silenced` or registered with `laravel_horizon::silence_jobs([...])` (for packages, whatever the order of the providers), show under Silenced instead of Completed.
 
 ## Metrics
 

@@ -22,7 +22,7 @@ use serde_json::Value;
 pub use config::{AutoScalingStrategy, Balance, HorizonConfig, SupervisorConfig, Trim, TrimSnapshots};
 pub use http::{AuthUsing, Authenticate, check};
 pub use options::{ProvisioningPlan, SupervisorOptions};
-pub use payload::{JobPayload, TagsUsing};
+pub use payload::{JobPayload, TagsUsing, silence_jobs, silenced_job_names};
 pub use provider::HorizonServiceProvider;
 pub use queue::{HorizonJob, HorizonRedisQueue};
 
