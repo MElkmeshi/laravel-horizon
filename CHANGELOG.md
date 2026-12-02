@@ -1,0 +1,9 @@
+# Changelog
+
+All notable changes to this package are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
+
+## Unreleased
+
+## 0.1.0 — 2026-12-02
+
+First release: a port of laravel/horizon 5.52.0 with its dashboard, configuration, master supervisor with balanced worker processes, job and failed job lists, tags and monitoring, metrics and snapshots, and the `horizon`, `horizon:status`, `horizon:pause`, `horizon:continue`, `horizon:terminate`, `horizon:clear`, `horizon:snapshot`, `horizon:list` and `horizon:clear-metrics` commands.

@@ -1,0 +1,415 @@
+//! A port of the PHP package's feature and controller tests where they map: recording jobs as
+//! they're pushed, run and failed, metrics and snapshots, tags and monitoring, retries, the
+//! master supervisor's records, the dashboard and the commands.
+//!
+//! These tests need a Redis server: set `HORIZON_TEST_REDIS_URL`, such as
+//! `redis://127.0.0.1:6379/15`. Without it they pass without running. Each test uses its own key
+//! prefix and queue, so they may share the server.
+
+use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use laravel::config::queue::FailedJobs;
+use laravel::queue::{Queueable, job};
+use laravel::testing::prelude::*;
+use laravel_horizon::repositories::jobs::JobRepository;
+use laravel_horizon::repositories::metrics::MetricsRepository;
+use laravel_horizon::supervisor::{MasterSupervisor, Spawner, WorkerHandle};
+use laravel_horizon::{HorizonConfig, HorizonServiceProvider, SupervisorConfig, SupervisorOptions};
+use serde_json::{Value, json};
+
+#[derive(Queueable)]
+pub struct SendInvoice {
+    pub invoice_id: i64,
+}
+
+#[job]
+impl SendInvoice {
+    async fn handle(self) -> laravel::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Queueable)]
+pub struct ChargeCard {
+    pub amount: i64,
+}
+
+#[job]
+impl ChargeCard {
+    async fn handle(self) -> laravel::Result<()> {
+        Err(laravel::Error::msg("The card was declined"))
+    }
+}
+
+fn redis_url() -> Option<String> {
+    std::env::var("HORIZON_TEST_REDIS_URL")
+        .ok()
+        .filter(|url| !url.is_empty())
+}
+
+fn unique(name: &str) -> String {
+    format!("{name}-{}", laravel::str::random(8).to_lowercase())
+}
+
+struct FakeWorker(Arc<AtomicBool>);
+
+impl WorkerHandle for FakeWorker {
+    fn pid(&self) -> Option<u32> {
+        Some(4242)
+    }
+    fn is_running(&mut self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+    fn exited_successfully(&mut self) -> Option<bool> {
+        (!self.is_running()).then_some(true)
+    }
+    fn terminate(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+    fn kill(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+    fn memory_usage(&self) -> Option<f64> {
+        None
+    }
+}
+
+fn fake_spawner() -> Spawner {
+    Arc::new(|_: &SupervisorOptions| -> io::Result<Box<dyn WorkerHandle>> {
+        Ok(Box::new(FakeWorker(Arc::new(AtomicBool::new(true)))))
+    })
+}
+
+fn app() -> Application {
+    let url = redis_url().unwrap_or_else(|| "redis://127.0.0.1:6379/15".to_owned());
+    let prefix = format!("{}:", unique("horizon-test"));
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("APP_URL", "http://localhost"),
+            ("APP_NAME", "Rivervo"),
+            ("APP_KEY", "base64:2fl+Ktvkfl+Fuz4Qp/A75G2RTiWVA/ZoKZvp6fiiM10="),
+            ("CACHE_STORE", "memory"),
+            ("QUEUE_CONNECTION", "redis"),
+            ("REDIS_URL", url.as_str()),
+            ("HORIZON_PREFIX", prefix.as_str()),
+            ("HORIZON_NAME", "Billing"),
+        ])
+        .with_config(|config, _| {
+            config.queue.failed = FailedJobs::Discard;
+        })
+        .with_providers(|providers| {
+            providers.add(
+                HorizonServiceProvider::new()
+                    .auth(|request| Box::pin(async move { request.headers.contains_key("x-horizon") }))
+                    .tags(|name, data| {
+                        if name.ends_with("SendInvoice") {
+                            vec![format!("invoice:{}", data["invoice_id"])]
+                        } else {
+                            Vec::new()
+                        }
+                    })
+                    .spawn_workers_with(fake_spawner()),
+            );
+        })
+        .create()
+}
+
+async fn api(app: &Application, path: &str) -> Value {
+    let response = app.get(format!("/horizon/api/{path}")).header("x-horizon", "1").await;
+    response.assert_ok();
+    response.json()
+}
+
+async fn work(app: &Application, queue: &str) {
+    app.command(&format!("queue:work redis --queue={queue} --stop-when-empty"))
+        .await
+        .assert_successful();
+}
+
+#[laravel::test(app = app)]
+async fn records_pushed_and_completed_jobs_with_metrics(app: Application) -> laravel::Result<()> {
+    if redis_url().is_none() {
+        return Ok(());
+    }
+    let queue = unique("invoices");
+    SendInvoice { invoice_id: 7 }.dispatch().on_queue(&queue).await?;
+
+    let pending = api(&app, "jobs/pending").await;
+    assert_eq!(pending["total"], 1);
+    let job = &pending["jobs"][0];
+    assert_eq!(job["status"], "pending");
+    assert_eq!(job["connection"], "redis");
+    assert_eq!(job["queue"], queue.as_str());
+    assert_eq!(job["index"], 0);
+    assert!(job["name"].as_str().unwrap().ends_with("SendInvoice"));
+    assert_eq!(job["payload"]["tags"], json!(["invoice:7"]));
+    assert_eq!(job["payload"]["type"], "job");
+    assert!(job["payload"]["pushedAt"].is_string());
+    let id = job["id"].as_str().unwrap().to_owned();
+
+    work(&app, &queue).await;
+
+    let completed = api(&app, "jobs/completed").await;
+    assert_eq!(completed["total"], 1);
+    assert_eq!(completed["jobs"][0]["id"], id.as_str());
+    assert_eq!(completed["jobs"][0]["status"], "completed");
+    assert!(completed["jobs"][0]["completed_at"].is_string());
+    assert_eq!(api(&app, "jobs/pending").await["total"], 0);
+    assert_eq!(api(&app, &format!("jobs/{id}")).await["status"], "completed");
+    assert_eq!(api(&app, "jobs/nope").await, json!([]));
+
+    let measured_jobs = api(&app, "metrics/jobs").await;
+    let name = measured_jobs[0].as_str().unwrap().to_owned();
+    assert!(name.ends_with("SendInvoice"));
+    assert_eq!(api(&app, "metrics/queues").await, json!([queue]));
+    let metrics = MetricsRepository::current()?;
+    assert_eq!(metrics.throughput_for_queue(&queue).await?, 1);
+    assert_eq!(metrics.throughput_for_job(&name).await?, 1);
+
+    let stats = api(&app, "stats").await;
+    assert_eq!(stats["recentJobs"], 1);
+    assert_eq!(stats["failedJobs"], 0);
+    assert_eq!(stats["jobsPerMinute"], 1.0);
+    assert_eq!(stats["status"], "inactive");
+    assert_eq!(stats["periods"], json!({ "failedJobs": 10080, "recentJobs": 60 }));
+
+    app.command("horizon:snapshot")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("Metrics snapshot stored successfully.");
+    let snapshots = api(&app, &format!("metrics/queues/{queue}")).await;
+    assert_eq!(snapshots[0]["throughput"], 1);
+    assert!(snapshots[0]["runtime"].is_number());
+    assert_eq!(snapshots[0]["wait"], 0.0);
+    assert_eq!(api(&app, &format!("metrics/jobs/{name}")).await[0]["throughput"], 1);
+    // The snapshot starts the counts again...
+    assert_eq!(metrics.throughput_for_queue(&queue).await?, 0);
+    // A second snapshot within the lock's time does nothing...
+    app.command("horizon:snapshot")
+        .await
+        .assert_successful()
+        .assert_error_output_missing("Metrics snapshot stored successfully.");
+
+    app.command("horizon:clear-metrics")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("Metrics cleared successfully.");
+    assert_eq!(api(&app, "metrics/queues").await, json!([]));
+    assert_eq!(api(&app, &format!("metrics/queues/{queue}")).await, json!([]));
+    Ok(())
+}
+
+#[laravel::test(app = app)]
+async fn records_failed_jobs_and_retries_them(app: Application) -> laravel::Result<()> {
+    if redis_url().is_none() {
+        return Ok(());
+    }
+    let queue = unique("payments");
+    ChargeCard { amount: 100 }.dispatch().on_queue(&queue).await?;
+    work(&app, &queue).await;
+
+    let failed = api(&app, "jobs/failed").await;
+    assert_eq!(failed["total"], 1);
+    let job = &failed["jobs"][0];
+    assert_eq!(job["status"], "failed");
+    assert!(job["exception"].as_str().unwrap().contains("The card was declined"));
+    assert_eq!(job["retried_by"], json!([]));
+    assert_eq!(job["payload"]["attempts"], 1);
+    let id = job["id"].as_str().unwrap().to_owned();
+    assert_eq!(api(&app, "stats").await["failedJobs"], 1);
+    assert_eq!(api(&app, &format!("jobs/failed/{id}")).await["id"], id.as_str());
+    assert_eq!(api(&app, "jobs/completed").await["total"], 0);
+
+    app.post(format!("/horizon/api/jobs/retry/{id}"))
+        .header("x-horizon", "1")
+        .await
+        .assert_ok();
+    let shown = api(&app, &format!("jobs/failed/{id}")).await;
+    let retries = shown["retried_by"].as_array().unwrap();
+    assert_eq!(retries.len(), 1);
+    assert_eq!(retries[0]["status"], "pending");
+    let retry_id = retries[0]["id"].as_str().unwrap().to_owned();
+    let pending = api(&app, "jobs/pending").await;
+    assert_eq!(pending["jobs"][0]["id"], retry_id.as_str());
+    assert_eq!(pending["jobs"][0]["payload"]["retry_of"], id.as_str());
+
+    // The retry fails again, which the original job's retries show...
+    work(&app, &queue).await;
+    let shown = api(&app, &format!("jobs/failed/{id}")).await;
+    assert_eq!(shown["retried_by"][0]["status"], "failed");
+    assert_eq!(api(&app, "jobs/failed").await["total"], 2);
+
+    // Retrying a job that didn't fail does nothing...
+    app.post("/horizon/api/jobs/retry/nope")
+        .header("x-horizon", "1")
+        .await
+        .assert_ok();
+    let jobs = JobRepository::current()?;
+    assert_eq!(jobs.delete_failed(&id).await?, 1);
+    assert_eq!(jobs.total_failed().await?, 1);
+    Ok(())
+}
+
+#[laravel::test(app = app)]
+async fn monitors_tags(app: Application) -> laravel::Result<()> {
+    if redis_url().is_none() {
+        return Ok(());
+    }
+    let queue = unique("monitored");
+    app.post("/horizon/api/monitoring")
+        .header("x-horizon", "1")
+        .json(json!({ "tag": "invoice:42" }))
+        .await
+        .assert_ok();
+    SendInvoice { invoice_id: 42 }.dispatch().on_queue(&queue).await?;
+    SendInvoice { invoice_id: 43 }.dispatch().on_queue(&queue).await?;
+    assert_eq!(
+        api(&app, "monitoring").await,
+        json!([{ "tag": "invoice:42", "count": 1 }])
+    );
+
+    work(&app, &queue).await;
+    let tagged = api(&app, "monitoring/invoice:42?tag=invoice:42&starting_at=0&limit=25").await;
+    assert_eq!(tagged["total"], 1);
+    assert_eq!(tagged["jobs"][0]["status"], "completed");
+    assert_eq!(tagged["jobs"][0]["payload"]["tags"], json!(["invoice:42"]));
+
+    app.delete("/horizon/api/monitoring/invoice%3A42")
+        .header("x-horizon", "1")
+        .await
+        .assert_ok();
+    assert_eq!(api(&app, "monitoring").await, json!([]));
+    Ok(())
+}
+
+#[laravel::test(app = app)]
+async fn serves_the_dashboard_to_authorized_requests(app: Application) -> laravel::Result<()> {
+    app.get("/horizon").await.assert_status(403);
+    app.get("/horizon/api/stats").await.assert_status(403);
+    let page = app.get("/horizon/dashboard").header("x-horizon", "1").await;
+    page.assert_ok();
+    let html = page.text();
+    assert!(html.contains("<title>Horizon - Billing</title>"));
+    assert!(html.contains("window.Horizon = {\"path\":\"horizon\",\"proxy_path\":\"\"};"));
+    assert!(html.contains("<style data-scheme=\"dark\">"));
+    assert!(!html.contains("__HORIZON_"));
+    Ok(())
+}
+
+#[laravel::test(app = app)]
+async fn the_master_supervisor_records_itself_and_its_supervisors(app: Application) -> laravel::Result<()> {
+    if redis_url().is_none() {
+        return Ok(());
+    }
+    app.command("horizon:status")
+        .await
+        .assert_exit_code(2)
+        .assert_error_output_contains("Horizon is inactive.");
+    app.command("horizon:list")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("No machines are running.");
+
+    let queue = unique("emails");
+    let mut config = HorizonConfig::default();
+    config.environment(
+        "testing",
+        [(
+            "supervisor-1",
+            SupervisorConfig::new()
+                .queue([queue.as_str(), "default"])
+                .max_processes(4),
+        )],
+    );
+    let mut master = MasterSupervisor::new("testing", fake_spawner());
+    master.deploy(&config)?;
+    assert_eq!(master.supervisors.len(), 1);
+    // Auto balancing: one pool per queue, starting at half way between min and max...
+    assert_eq!(master.supervisors[0].pools.len(), 2);
+    assert_eq!(master.supervisors[0].total_process_count(), 2);
+    assert_eq!(master.loop_once(&config).await?, None);
+
+    let masters = api(&app, "masters").await;
+    let record = &masters[&master.name];
+    assert_eq!(record["status"], "running");
+    assert_eq!(record["environment"], "testing");
+    assert_eq!(record["pid"], std::process::id().to_string());
+    let supervisor = &record["supervisors"][0];
+    assert_eq!(supervisor["name"], format!("{}:supervisor-1", master.name));
+    assert_eq!(supervisor["status"], "running");
+    assert_eq!(supervisor["options"]["queue"], format!("{queue},default"));
+    assert_eq!(supervisor["options"]["balance"], "auto");
+
+    let stats = api(&app, "stats").await;
+    assert_eq!(stats["status"], "running");
+    assert_eq!(stats["processes"], 2);
+    let workload = api(&app, "workload").await;
+    let names: Vec<&str> = workload
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|queue| queue["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&queue.as_str()));
+    app.command("horizon:status")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("Horizon is running.");
+    app.command("horizon:list")
+        .await
+        .assert_successful()
+        .assert_output_contains("supervisor-1");
+
+    master.pause();
+    master.loop_once(&config).await?;
+    assert_eq!(api(&app, "stats").await["status"], "paused");
+    app.command("horizon:status")
+        .await
+        .assert_exit_code(1)
+        .assert_error_output_contains("Horizon is paused.");
+    master.resume();
+    master.loop_once(&config).await?;
+
+    master.terminate(true).await?;
+    assert_eq!(api(&app, "masters").await, json!([]));
+    Ok(())
+}
+
+#[laravel::test(app = app)]
+async fn clears_a_queue(app: Application) -> laravel::Result<()> {
+    if redis_url().is_none() {
+        return Ok(());
+    }
+    let queue = unique("cleared");
+    SendInvoice { invoice_id: 1 }.dispatch().on_queue(&queue).await?;
+    SendInvoice { invoice_id: 2 }.dispatch().on_queue(&queue).await?;
+    app.command(&format!("horizon:clear redis --queue={queue}"))
+        .await
+        .assert_successful()
+        .assert_error_output_contains(&format!("Cleared 2 jobs from the [{queue}] queue."));
+    assert_eq!(api(&app, "jobs/pending").await["total"], 0);
+    Ok(())
+}
+
+#[laravel::test(app = app)]
+async fn signals_nothing_without_masters(app: Application) -> laravel::Result<()> {
+    if redis_url().is_none() {
+        return Ok(());
+    }
+    app.command("horizon:pause")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("No processes to pause.");
+    app.command("horizon:continue")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("No processes to continue.");
+    app.command("horizon:terminate")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("No processes to terminate.");
+    Ok(())
+}

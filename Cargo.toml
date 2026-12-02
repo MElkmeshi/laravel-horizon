@@ -1,0 +1,31 @@
+[package]
+name = "laravel-horizon"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+description = "A dashboard and code-driven configuration for Laravel Rust's Redis queues: a port of laravel/horizon."
+repository = "https://github.com/rivervo/laravel-horizon"
+readme = "README.md"
+keywords = ["laravel", "horizon", "queue", "redis", "dashboard"]
+categories = ["web-programming", "asynchronous"]
+include = ["src/**", "resources/**", "examples/**", "Cargo.toml", "README.md", "LICENSE.md", "CHANGELOG.md", "rustfmt.toml"]
+
+[dependencies]
+laravel-rust = { version = "0.1.4", default-features = false, features = ["redis"] }
+futures-util = "0.3"
+http = "1"
+indexmap = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "time", "signal", "macros"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["v7"] }
+form_urlencoded = "1"
+rand = "0.9"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+laravel-rust = { version = "0.1.4", default-features = false, features = ["redis"] }
