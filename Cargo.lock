@@ -1504,7 +1504,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-horizon"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "form_urlencoded",
  "futures-util",

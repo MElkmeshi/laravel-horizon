@@ -285,6 +285,26 @@ async fn monitors_tags(app: Application) -> laravel::Result<()> {
     Ok(())
 }
 
+/// PHP reads `$request->tag`, which the query string may hold too.
+#[laravel::test(app = app)]
+async fn monitors_a_tag_from_the_query_string(app: Application) -> laravel::Result<()> {
+    if redis_url().is_none() {
+        return Ok(());
+    }
+    app.post("/horizon/api/monitoring?tag=order%3A7")
+        .header("x-horizon", "1")
+        .await
+        .assert_ok();
+    assert_eq!(api(&app, "monitoring").await, json!([{ "tag": "order:7", "count": 0 }]));
+
+    app.delete("/horizon/api/monitoring/order%3A7")
+        .header("x-horizon", "1")
+        .await
+        .assert_ok();
+    assert_eq!(api(&app, "monitoring").await, json!([]));
+    Ok(())
+}
+
 #[laravel::test(app = app)]
 async fn serves_the_dashboard_to_authorized_requests(app: Application) -> laravel::Result<()> {
     app.get("/horizon").await.assert_status(403);

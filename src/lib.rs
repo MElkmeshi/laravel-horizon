@@ -8,6 +8,7 @@ mod listeners;
 mod options;
 mod payload;
 mod provider;
+mod query_input;
 mod queue;
 pub mod repositories;
 mod store;

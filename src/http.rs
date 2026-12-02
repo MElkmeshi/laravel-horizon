@@ -278,7 +278,8 @@ async fn monitoring_index() -> laravel::Result<Response> {
 
 /// `MonitoringController::store()`: the `MonitorTag` job, run at once.
 async fn monitoring_store(request: Request) -> laravel::Result<Response> {
-    let params: Map<String, Value> = request.parse().unwrap_or_default();
+    // `$request->tag`: the body's field, or else the query string's.
+    let params: Map<String, Value> = crate::query_input::input(&request).unwrap_or_default();
     if let Some(tag) = params.get("tag").and_then(Value::as_str).filter(|tag| !tag.is_empty()) {
         TagRepository::current()?.monitor(tag).await?;
     }
